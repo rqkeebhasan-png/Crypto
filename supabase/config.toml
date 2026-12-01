@@ -1,0 +1,2 @@
+[functions.market-scanner]
+verify_jwt = false
