@@ -1,4 +1,11 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
+import {
+  analyzeSetup,
+  fetchFuturesUniverse,
+  fetchGainerHistory,
+  type FuturesMarket,
+  type GainerSettings,
+} from "./gainers.ts";
 
 type Settings = {
   tp_pct: number;
@@ -11,6 +18,9 @@ type Settings = {
   rsi_max: number;
   volume_lookback: number;
   volume_multiplier: number;
+} & GainerSettings & {
+  gainer_max_watchlist: number;
+  gainer_watchlist_days: number;
 };
 
 type Candle = { close: number; volume: number };
@@ -21,6 +31,7 @@ const BINANCE = "https://data-api.binance.vision";
 const BYBIT = "https://api.bybit.com";
 const MAX_SYMBOLS = 50;
 const MAX_OPEN_SIGNALS = 5;
+const ACTIVE_GAINER_STATUSES = ["WAIT_RETRACE", "WEAK_RETRACE", "WAIT_SWEEP", "WAIT_MSS", "CONFIRMED"] as const;
 
 function retryDelayMilliseconds(header: string | null): number | null {
   if (!header) return null;
@@ -198,6 +209,210 @@ function hasBuySignal(candles: Candle[], settings: Settings): boolean {
   return crossedUp && rsi !== null && rsi >= settings.rsi_min && rsi <= settings.rsi_max && volumeConfirmed;
 }
 
+function isoDate(timestamp: number | null): string | null {
+  return timestamp === null ? null : new Date(timestamp).toISOString();
+}
+
+async function scanTopGainers(
+  supabase: ReturnType<typeof createClient>,
+  settings: Settings,
+  warnings: string[],
+): Promise<{ pairsScanned: number; setupsConfirmed: number }> {
+  const { markets } = await fetchFuturesUniverse(fetchJson);
+  const { data: activeRows, error: activeRowsError } = await supabase
+    .from("gainer_watchlist")
+    .select("symbol,status,expires_at,watchlist_started_at")
+    .in("status", [...ACTIVE_GAINER_STATUSES]);
+  if (activeRowsError) throw new Error(`Could not load active gainer watchlist: ${activeRowsError.message}`);
+
+  const now = new Date();
+  const activeBySymbol = new Map(
+    (activeRows ?? [])
+      .filter((row) => new Date(row.expires_at).getTime() > now.getTime())
+      .map((row) => [row.symbol as string, row]),
+  );
+  const expiredSymbols = (activeRows ?? [])
+    .filter((row) => new Date(row.expires_at).getTime() <= now.getTime())
+    .map((row) => row.symbol as string);
+  if (expiredSymbols.length) {
+    const { error } = await supabase
+      .from("gainer_watchlist")
+      .update({ status: "EXPIRED", status_reason: "Four-day watchlist retention elapsed.", updated_at: now.toISOString() })
+      .in("symbol", expiredSymbols);
+    if (error) throw new Error(`Could not expire old gainer watchlist rows: ${error.message}`);
+  }
+
+  const marketBySymbol = new Map(markets.map((market) => [market.symbol, market]));
+  const excludedSymbols = new Set<string>();
+  const activeCandidates: FuturesMarket[] = [];
+  for (const [symbol] of activeBySymbol) {
+    const market = marketBySymbol.get(symbol);
+    if (!market) {
+      excludedSymbols.add(symbol);
+      continue;
+    }
+    if (market.quoteVolume < settings.gainer_min_quote_volume) {
+      excludedSymbols.add(symbol);
+      continue;
+    }
+    if (market.fundingRatePct === null || market.fundingRatePct >= settings.gainer_funding_max_pct) {
+      excludedSymbols.add(symbol);
+      continue;
+    }
+    activeCandidates.push(market);
+  }
+
+  activeCandidates.sort((left, right) => {
+    const leftConfirmed = activeBySymbol.get(left.symbol)?.status === "CONFIRMED" ? 1 : 0;
+    const rightConfirmed = activeBySymbol.get(right.symbol)?.status === "CONFIRMED" ? 1 : 0;
+    return rightConfirmed - leftConfirmed || right.priceChangePct - left.priceChangePct;
+  });
+  const overflowCandidates = activeCandidates.splice(settings.gainer_max_watchlist);
+  const overflowSymbols = new Set(overflowCandidates.map((market) => market.symbol));
+  overflowSymbols.forEach((symbol) => excludedSymbols.add(symbol));
+
+  const excludedUpdates = [...excludedSymbols].map((symbol) => {
+    const market = marketBySymbol.get(symbol);
+    return {
+      symbol,
+      status: "EXCLUDED",
+      status_reason: !market
+        ? "Contract is no longer listed as a tradable USDT perpetual."
+        : overflowSymbols.has(symbol)
+          ? "The configured active watchlist capacity is full."
+        : market.quoteVolume < settings.gainer_min_quote_volume
+          ? "24-hour quote volume fell below the configured minimum."
+          : market.fundingRatePct === null
+            ? "Current funding rate is unavailable."
+            : "Positive funding reached the crowded-long exclusion threshold.",
+      ...(market ? {
+        price_change_24h_pct: market.priceChangePct,
+        quote_volume_24h: market.quoteVolume,
+        funding_rate_pct: market.fundingRatePct,
+        current_price: market.price,
+      } : {}),
+      updated_at: now.toISOString(),
+      last_scanned_at: now.toISOString(),
+    };
+  });
+  for (const update of excludedUpdates) {
+    const { symbol, ...values } = update;
+    const { error } = await supabase.from("gainer_watchlist").update(values).eq("symbol", symbol);
+    if (error) throw new Error(`Could not exclude ${symbol} from the gainer watchlist: ${error.message}`);
+  }
+
+  const newCandidates = markets
+    .filter((market) =>
+      !activeBySymbol.has(market.symbol) &&
+      market.priceChangePct >= settings.gainer_min_change_pct &&
+      market.quoteVolume >= settings.gainer_min_quote_volume &&
+      market.fundingRatePct !== null &&
+      market.fundingRatePct < settings.gainer_funding_max_pct
+    )
+    .slice(0, Math.max(0, settings.gainer_max_watchlist - activeCandidates.length));
+  const candidates = [...activeCandidates, ...newCandidates];
+  if (candidates.length === 0) return { pairsScanned: 0, setupsConfirmed: 0 };
+
+  let setupsConfirmed = 0;
+  const results = await mapLimit(candidates, 5, async (market) => {
+    try {
+      const history = await fetchGainerHistory(market.symbol, fetchJson);
+      if (history.oiGrowth24hPct === null) {
+        warnings.push(`${market.symbol}: insufficient open-interest history for the 24-hour crowding filter.`);
+        return null;
+      }
+      if (history.oiGrowth24hPct >= settings.gainer_oi_growth_max_pct) {
+        const { error } = await supabase
+          .from("gainer_watchlist")
+          .update({
+            status: "EXCLUDED",
+            status_reason: "Open interest increased to the crowded-long exclusion threshold.",
+            oi_growth_24h_pct: history.oiGrowth24hPct,
+            price_change_24h_pct: market.priceChangePct,
+            quote_volume_24h: market.quoteVolume,
+            funding_rate_pct: market.fundingRatePct,
+            current_price: market.price,
+            updated_at: now.toISOString(),
+            last_scanned_at: now.toISOString(),
+          })
+          .eq("symbol", market.symbol);
+        if (error) throw new Error(`Could not exclude ${market.symbol} for high open interest: ${error.message}`);
+        return null;
+      }
+
+      const analysis = analyzeSetup(history, market, settings);
+      if (!analysis) {
+        if (activeBySymbol.has(market.symbol)) {
+          const { error } = await supabase
+            .from("gainer_watchlist")
+            .update({
+              status: "INVALIDATED",
+              status_reason: "Impulse no longer meets the candle-quality and structure filters.",
+              oi_growth_24h_pct: history.oiGrowth24hPct,
+              current_price: market.price,
+              updated_at: now.toISOString(),
+              last_scanned_at: now.toISOString(),
+            })
+            .eq("symbol", market.symbol);
+          if (error) throw new Error(`Could not invalidate ${market.symbol}: ${error.message}`);
+        }
+        return null;
+      }
+
+      const previous = activeBySymbol.get(market.symbol);
+      const startedAt = previous?.watchlist_started_at ?? now.toISOString();
+      const expiryAt = previous?.expires_at ?? new Date(now.getTime() + settings.gainer_watchlist_days * 86_400_000).toISOString();
+      const payload = {
+        symbol: market.symbol,
+        status: analysis.status,
+        status_reason: analysis.statusReason,
+        price_change_24h_pct: market.priceChangePct,
+        quote_volume_24h: market.quoteVolume,
+        funding_rate_pct: market.fundingRatePct,
+        oi_growth_24h_pct: history.oiGrowth24hPct,
+        current_price: market.price,
+        impulse_low: analysis.impulse.low,
+        impulse_high: analysis.impulse.high,
+        impulse_start_at: isoDate(analysis.impulse.startAt),
+        impulse_high_at: isoDate(analysis.impulse.highAt),
+        impulse_pct: analysis.impulse.percent,
+        retrace_pct: analysis.retracePct * 100,
+        retrace_band: analysis.retraceBand,
+        order_block_low: analysis.impulse.orderBlock?.low ?? null,
+        order_block_high: analysis.impulse.orderBlock?.high ?? null,
+        fvg_low: analysis.impulse.fvg?.low ?? null,
+        fvg_high: analysis.impulse.fvg?.high ?? null,
+        zone_confluence: analysis.impulse.zoneConfluence,
+        room_to_run: analysis.impulse.roomToRun,
+        manual_review_required: true,
+        sweep_low: analysis.sweepLow,
+        swept_at: isoDate(analysis.sweptAt),
+        last_lower_high: analysis.lastLowerHigh,
+        confirmed_at: isoDate(analysis.confirmedAt),
+        liquidity_target: analysis.liquidityTarget,
+        watchlist_started_at: startedAt,
+        expires_at: expiryAt,
+        last_scanned_at: now.toISOString(),
+        updated_at: now.toISOString(),
+      };
+      const { error } = await supabase.from("gainer_watchlist").upsert(payload, { onConflict: "symbol" });
+      if (error) throw new Error(`Could not save ${market.symbol} gainer setup: ${error.message}`);
+      if (analysis.status === "CONFIRMED" && previous?.status !== "CONFIRMED") setupsConfirmed += 1;
+      return payload;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : `Unexpected gainer scan error for ${market.symbol}`;
+      console.error(`Top-gainer analysis failed for ${market.symbol}`, error);
+      warnings.push(message);
+      return null;
+    }
+  });
+
+  return {
+    pairsScanned: candidates.length,
+    setupsConfirmed,
+  };
+}
+
 Deno.serve(async (request) => {
   if (request.method === "OPTIONS") {
     return new Response("ok", { headers: { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "content-type,x-scanner-secret", "Access-Control-Allow-Methods": "POST,OPTIONS" } });
@@ -227,7 +442,7 @@ Deno.serve(async (request) => {
   try {
     const { data: settings, error: settingsError } = await supabase
       .from("settings")
-      .select("tp_pct,sl_pct,max_hold_minutes,ema_fast_period,ema_slow_period,rsi_period,rsi_min,rsi_max,volume_lookback,volume_multiplier")
+      .select("tp_pct,sl_pct,max_hold_minutes,ema_fast_period,ema_slow_period,rsi_period,rsi_min,rsi_max,volume_lookback,volume_multiplier,gainer_min_change_pct,gainer_min_quote_volume,gainer_max_watchlist,gainer_watchlist_days,gainer_impulse_min_pct,gainer_body_ratio_min,gainer_volume_multiplier,gainer_volume_lookback,gainer_retrace_valid_min,gainer_retrace_valid_max,gainer_retrace_invalid,gainer_room_multiplier,gainer_funding_max_pct,gainer_oi_growth_max_pct,gainer_confirmation_timeframe,gainer_sweep_rule")
       .eq("id", 1)
       .single();
     if (settingsError || !settings) throw new Error(`Could not load scanner settings: ${settingsError?.message ?? "No settings row"}`);
@@ -284,6 +499,18 @@ Deno.serve(async (request) => {
       if (created === true) signalsCreated += 1;
     }
 
+    let gainerPairsScanned = 0;
+    let setupsConfirmed = 0;
+    try {
+      const gainerResult = await scanTopGainers(supabase, settings as Settings, warnings);
+      gainerPairsScanned = gainerResult.pairsScanned;
+      setupsConfirmed = gainerResult.setupsConfirmed;
+    } catch (gainerError) {
+      const message = gainerError instanceof Error ? gainerError.message : "Unexpected Binance futures scanner error";
+      console.error("Top-gainer second-leg scan failed", gainerError);
+      warnings.push(`Top-gainer scan failed: ${message}`);
+    }
+
     const { error: updateLogError } = await supabase
       .from("scan_logs")
       .update({
@@ -291,13 +518,15 @@ Deno.serve(async (request) => {
         provider: snapshot.provider,
         symbols_scanned: snapshot.markets.length,
         signals_created: signalsCreated,
+        gainer_pairs_scanned: gainerPairsScanned,
+        setups_confirmed: setupsConfirmed,
         error_message: warnings.length ? warnings.join(" ").slice(0, 1000) : null,
         completed_at: new Date().toISOString(),
         duration_ms: Date.now() - started,
       })
       .eq("id", log.id);
     if (updateLogError) console.error("Unable to finalize scan log", updateLogError);
-    return Response.json({ status: warnings.length ? "PARTIAL" : "SUCCESS", warnings, provider: snapshot.provider, symbols_scanned: snapshot.markets.length, signals_created: signalsCreated });
+    return Response.json({ status: warnings.length ? "PARTIAL" : "SUCCESS", warnings, provider: snapshot.provider, symbols_scanned: snapshot.markets.length, signals_created: signalsCreated, gainer_pairs_scanned: gainerPairsScanned, setups_confirmed: setupsConfirmed });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unexpected scanner error";
     console.error("Market scan failed", error);

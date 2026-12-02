@@ -13,6 +13,7 @@ import {
   ExternalLink,
   Gauge,
   LayoutDashboard,
+  Layers3,
   RefreshCw,
   Settings2,
   SlidersHorizontal,
@@ -21,9 +22,10 @@ import {
   WifiOff,
 } from "lucide-react";
 import { supabase } from "./lib/supabase";
-import type { ScanLog, Settings, Signal, SignalMetrics } from "./lib/types";
+import type { GainerSetup, ScanLog, Settings, Signal, SignalMetrics } from "./lib/types";
 
-type Page = "overview" | "settings";
+type Page = "overview" | "setups" | "settings";
+const activeGainerStatuses = ["WAIT_RETRACE", "WEAK_RETRACE", "WAIT_SWEEP", "WAIT_MSS", "CONFIRMED"] as const;
 
 const emptyMetrics: SignalMetrics = {
   closed_count: 0,
@@ -37,6 +39,10 @@ const emptyMetrics: SignalMetrics = {
 function formatPrice(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return "—";
   return `$${value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 8 })}`;
+}
+
+function formatCompact(value: number): string {
+  return new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 }).format(value);
 }
 
 function formatPct(value: number | null | undefined, signed = true): string {
@@ -68,6 +74,7 @@ function Brand() {
 function App() {
   const [page, setPage] = useState<Page>("overview");
   const [signals, setSignals] = useState<Signal[]>([]);
+  const [gainerSetups, setGainerSetups] = useState<GainerSetup[]>([]);
   const [settings, setSettings] = useState<Settings | null>(null);
   const [latestScan, setLatestScan] = useState<ScanLog | null>(null);
   const [metrics, setMetrics] = useState<SignalMetrics>(emptyMetrics);
@@ -79,15 +86,17 @@ function App() {
   const refreshDashboard = useCallback(async () => {
     if (!supabase) return;
     try {
-      const [signalResult, settingsResult, scanResult, metricsResult] = await Promise.all([
+      const [signalResult, gainerResult, settingsResult, scanResult, metricsResult] = await Promise.all([
         supabase.from("signals").select("*").order("created_at", { ascending: false }).limit(200),
+        supabase.from("gainer_watchlist").select("*").in("status", [...activeGainerStatuses]).order("last_scanned_at", { ascending: false }).limit(25),
         supabase.from("settings").select("*").eq("id", 1).single(),
         supabase.from("scan_logs").select("*").order("started_at", { ascending: false }).limit(1).maybeSingle(),
         supabase.from("signal_metrics").select("*").single(),
       ]);
-      const error = signalResult.error ?? settingsResult.error ?? scanResult.error ?? metricsResult.error;
+      const error = signalResult.error ?? gainerResult.error ?? settingsResult.error ?? scanResult.error ?? metricsResult.error;
       if (error) throw error;
       setSignals((signalResult.data ?? []) as Signal[]);
+      setGainerSetups((gainerResult.data ?? []) as GainerSetup[]);
       setSettings(settingsResult.data as Settings);
       setLatestScan(scanResult.data as ScanLog | null);
       setMetrics((metricsResult.data as SignalMetrics | null) ?? emptyMetrics);
@@ -104,6 +113,7 @@ function App() {
     const client = supabase;
     if (!client) {
       setSignals([]);
+      setGainerSetups([]);
       setLoading(false);
       return;
     }
@@ -111,6 +121,7 @@ function App() {
     const channel = client
       .channel("signaldesk-dashboard")
       .on("postgres_changes", { event: "*", schema: "public", table: "signals" }, () => { void refreshDashboard(); })
+      .on("postgres_changes", { event: "*", schema: "public", table: "gainer_watchlist" }, () => { void refreshDashboard(); })
       .on("postgres_changes", { event: "*", schema: "public", table: "scan_logs" }, () => { void refreshDashboard(); })
       .on("postgres_changes", { event: "*", schema: "public", table: "settings" }, () => { void refreshDashboard(); })
       .subscribe((status) => {
@@ -222,6 +233,9 @@ function App() {
           <button className={`nav-item ${page === "overview" ? "active" : ""}`} onClick={() => setPage("overview")}>
             <LayoutDashboard size={17} /> Overview
           </button>
+          <button className={`nav-item ${page === "setups" ? "active" : ""}`} onClick={() => setPage("setups")}>
+            <Layers3 size={17} /> Second-leg setups
+          </button>
           <button className={`nav-item ${page === "settings" ? "active" : ""}`} onClick={() => setPage("settings")}>
             <SlidersHorizontal size={17} /> Strategy settings
           </button>
@@ -241,7 +255,7 @@ function App() {
 
       <main className="main-content">
         <header className="topbar">
-          <div className="breadcrumbs"><span>Workspace</span><ChevronRight size={14} /><strong>{page === "overview" ? "Overview" : "Strategy settings"}</strong></div>
+          <div className="breadcrumbs"><span>Workspace</span><ChevronRight size={14} /><strong>{page === "overview" ? "Overview" : page === "setups" ? "Second-leg setups" : "Strategy settings"}</strong></div>
           <div className="topbar-right">
             <span className={`connection-indicator ${priceError || refreshError ? "warning" : ""}`}>
               {priceError || refreshError ? <WifiOff size={14} /> : <Wifi size={14} />}
@@ -271,6 +285,8 @@ function App() {
             onRefresh={() => { void refreshDashboard(); }}
             onOpenSettings={() => setPage("settings")}
           />
+        ) : page === "setups" ? (
+          <SecondLegPage setups={gainerSetups} loading={loading} onRefresh={() => { void refreshDashboard(); }} />
         ) : (
           <SettingsPage settings={settings} />
         )}
@@ -379,6 +395,8 @@ function Dashboard({ closedSignals, latestScan, loading, metrics, openSignals, p
             <div><span>Market data source</span><strong>{latestScan?.provider ?? "Not connected"}{latestScan?.provider === "BYBIT" ? " · fallback" : ""}</strong></div>
             <div><span>Pairs checked</span><strong>{latestScan?.symbols_scanned ?? 0} USDT pairs</strong></div>
             <div><span>Signals found</span><strong>{latestScan?.signals_created ?? 0} this scan</strong></div>
+            <div><span>Futures pairs checked</span><strong>{latestScan?.gainer_pairs_scanned ?? 0} this scan</strong></div>
+            <div><span>Second-leg confirmations</span><strong>{latestScan?.setups_confirmed ?? 0} this scan</strong></div>
           </div>
           <button className="strategy-link" onClick={onOpenSettings}><span><Settings2 size={15} /> Review strategy parameters</span><ChevronRight size={15} /></button>
         </div>
@@ -412,6 +430,66 @@ function EmptyState({ icon, title, description }: { icon: ReactNode; title: stri
   return <div className="empty-state"><div className="empty-icon">{icon}</div><strong>{title}</strong><span>{description}</span></div>;
 }
 
+function SecondLegPage({ setups, loading, onRefresh }: { setups: GainerSetup[]; loading: boolean; onRefresh: () => void }) {
+  return (
+    <div className="page-content">
+      <section className="page-heading">
+        <div>
+          <span className="eyebrow">BINANCE USDT PERPETUALS</span>
+          <h1>Top gainer second-leg setups</h1>
+          <p>Separate futures watchlist · no entries, position sizing, stops, or targets are generated.</p>
+        </div>
+        <button className="button button-secondary" onClick={onRefresh}><RefreshCw size={15} /> Refresh</button>
+      </section>
+
+      <div className="setup-disclaimer">
+        <CircleHelp size={16} />
+        <span>Automated swing, order-block, FVG, and supply checks are approximations. Review chart structure and every setup manually; a confirmation is not a trade signal.</span>
+      </div>
+
+      <section className="panel setups-panel">
+        <div className="panel-heading">
+          <div className="panel-title-group">
+            <div className="panel-icon green-icon"><Layers3 size={17} /></div>
+            <div><h2>Active watchlist</h2><p>Impulse, retracement, sweep, and MSS lifecycle</p></div>
+          </div>
+          <span className="count-pill">{setups.length} / 25 tracked</span>
+        </div>
+        <div className="table-scroll">
+          <table className="setups-table">
+            <thead>
+              <tr><th>PAIR</th><th>STAGE</th><th>24H GAIN</th><th>IMPULSE</th><th>RETRACE</th><th>FUNDING</th><th>O.I. GROWTH</th><th>LIQUIDITY TARGET</th><th>REVIEW</th><th>EXPIRES</th></tr>
+            </thead>
+            <tbody>
+              {setups.map((setup) => (
+                <tr key={setup.symbol}>
+                  <td><div className="asset-cell"><span className="coin-icon">{setup.symbol.slice(0, 1)}</span><strong>{setup.symbol}</strong></div></td>
+                  <td><span className={`setup-status ${setup.status.toLowerCase().replaceAll("_", "-")}`}>{setup.status.replaceAll("_", " ")}</span></td>
+                  <td className="number-cell">{formatPct(Number(setup.price_change_24h_pct))}</td>
+                  <td className="number-cell">{formatPct(Number(setup.impulse_pct), false)}</td>
+                  <td className="number-cell">{setup.retrace_pct === null ? "—" : formatPct(Number(setup.retrace_pct), false)}</td>
+                  <td className="number-cell">{setup.funding_rate_pct === null ? "—" : formatPct(Number(setup.funding_rate_pct))}</td>
+                  <td className="number-cell">{setup.oi_growth_24h_pct === null ? "—" : formatPct(Number(setup.oi_growth_24h_pct))}</td>
+                  <td className="number-cell">{formatPrice(setup.liquidity_target)}</td>
+                  <td><span className={setup.room_to_run && setup.zone_confluence ? "review-pass" : "review-check"}>{setup.room_to_run && setup.zone_confluence ? "Zone / room pass" : "Review zones"}</span></td>
+                  <td className="muted-cell">{formatDate(setup.expires_at)}</td>
+                </tr>
+              ))}
+              {!setups.length && <tr><td className="empty-table" colSpan={10}>{loading ? <><span className="spinner tiny-spinner" /> Loading setups…</> : <EmptyState icon={<Layers3 size={19} />} title="No active setups" description="Qualified Binance perpetuals appear here when the scanner finds a structured impulse." />}</td></tr>}
+            </tbody>
+          </table>
+        </div>
+        {setups.length > 0 && <div className="setup-row-notes">
+          {setups.map((setup) => (
+            <p key={`${setup.symbol}-reason`}><strong>{setup.symbol}:</strong> Impulse {formatPrice(Number(setup.impulse_low))}–{formatPrice(Number(setup.impulse_high))}. {setup.status_reason ?? "Review OB/FVG confluence and higher-timeframe context manually."}</p>
+          ))}
+        </div>}
+      </section>
+      <footer className="page-footer"><span>Watchlist retention: up to 4 days · max 25 active contracts</span><span><Eye size={13} /> Public read-only data</span></footer>
+    </div>
+  );
+}
+
 const settingGroups: { title: string; description: string; icon: ReactNode; fields: { key: keyof Settings; label: string; suffix?: string; min: number; max: number; step: number; hint: string }[] }[] = [
   {
     title: "Trade management",
@@ -442,6 +520,27 @@ const settingGroups: { title: string; description: string; icon: ReactNode; fiel
     fields: [
       { key: "volume_lookback", label: "Volume average period", suffix: "candles", min: 2, max: 100, step: 1, hint: "Number of previous 15-minute candles used for average volume." },
       { key: "volume_multiplier", label: "Volume multiplier", suffix: "× average", min: 0.1, max: 100, step: 0.1, hint: "Latest closed candle volume must exceed this multiple of the average." },
+    ],
+  },
+  {
+    title: "Top gainer second-leg filters",
+    description: "USDT perpetual watchlist thresholds; settings are read-only here.",
+    icon: <TrendingUp size={17} />,
+    fields: [
+      { key: "gainer_min_change_pct", label: "Minimum 24-hour gain", suffix: "%", min: 1, max: 500, step: 1, hint: "Minimum percentage gain to enter the gainer universe." },
+      { key: "gainer_min_quote_volume", label: "Minimum quote volume", suffix: "USDT", min: 1, max: 1000000000, step: 1000000, hint: "Minimum 24-hour contract quote volume." },
+      { key: "gainer_max_watchlist", label: "Maximum active contracts", min: 1, max: 25, step: 1, hint: "Upper bound for active watchlist contracts." },
+      { key: "gainer_watchlist_days", label: "Watchlist retention", suffix: "days", min: 1, max: 4, step: 1, hint: "Setups expire after this many days." },
+      { key: "gainer_impulse_min_pct", label: "Minimum impulse", suffix: "%", min: 1, max: 500, step: 1, hint: "Minimum 1-hour swing-low to swing-high move." },
+      { key: "gainer_body_ratio_min", label: "Minimum candle body / range", min: 0, max: 1, step: 0.05, hint: "Each 1-hour impulse candle's body-to-range ratio must meet this value." },
+      { key: "gainer_volume_multiplier", label: "Impulse volume multiplier", suffix: "× average", min: 0.1, max: 100, step: 0.1, hint: "Impulse average volume compared with prior 20 candles." },
+      { key: "gainer_volume_lookback", label: "Impulse volume average period", suffix: "candles", min: 2, max: 100, step: 1, hint: "Number of pre-impulse 1-hour candles used for average volume." },
+      { key: "gainer_retrace_valid_min", label: "Valid retracement starts", suffix: "fraction", min: 0.1, max: 0.9, step: 0.01, hint: "Lower bound of the preferred Fibonacci retracement band." },
+      { key: "gainer_retrace_valid_max", label: "Valid retracement ends", suffix: "fraction", min: 0.1, max: 0.95, step: 0.01, hint: "Upper bound of the preferred Fibonacci retracement band." },
+      { key: "gainer_retrace_invalid", label: "Invalidation retracement", suffix: "fraction", min: 0.1, max: 0.99, step: 0.001, hint: "Retracement beyond this level invalidates the impulse." },
+      { key: "gainer_room_multiplier", label: "Room-to-run multiplier", suffix: "× zone", min: 0.1, max: 10, step: 0.1, hint: "Minimum distance to estimated daily supply, in retracement-zone heights." },
+      { key: "gainer_funding_max_pct", label: "Crowded funding threshold", suffix: "% / 8h", min: 0, max: 5, step: 0.001, hint: "Exclude contracts at or above this positive funding rate." },
+      { key: "gainer_oi_growth_max_pct", label: "Crowded OI growth threshold", suffix: "% / 24h", min: 0, max: 500, step: 1, hint: "Exclude contracts at or above this open-interest growth." },
     ],
   },
 ];
@@ -487,6 +586,15 @@ function SettingsPage({ settings }: { settings: Settings | null }) {
                 <div className="summary-rule"><span>Stop loss</span><strong className="negative">−{settings.sl_pct}%</strong></div>
                 <div className="summary-rule"><span>Max open signals</span><strong>5</strong></div>
                 <div className="summary-rule"><span>Pair universe</span><strong>Top 50 USDT</strong></div>
+              </div>
+              <div className="panel strategy-summary second-leg-summary">
+                <span className="summary-eyebrow"><Layers3 size={14} /> SECOND-LEG WATCHLIST</span>
+                <h3>Futures setup<br />confirmation</h3>
+                <p>A separate read-only lifecycle tracker. Confirmed states are chart-review alerts, not entries or generated trade parameters.</p>
+                <div className="summary-rule"><span>Minimum gain</span><strong>{settings.gainer_min_change_pct}%</strong></div>
+                <div className="summary-rule"><span>Minimum quote volume</span><strong>{formatCompact(settings.gainer_min_quote_volume)} USDT</strong></div>
+                <div className="summary-rule"><span>Active watchlist</span><strong>{settings.gainer_max_watchlist} max · {settings.gainer_watchlist_days} days</strong></div>
+                <div className="summary-rule"><span>Confirmation</span><strong>{settings.gainer_confirmation_timeframe} · {settings.gainer_sweep_rule.replaceAll("_", " ")}</strong></div>
               </div>
             </aside>
           </div>

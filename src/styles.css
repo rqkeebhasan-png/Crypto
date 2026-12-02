@@ -151,6 +151,21 @@ tbody tr:hover { background: #131923; }
 .status-badge.win { border-color: #41d99b24; background: #41d99b0c; color: #51d39b; }
 .status-badge.loss { border-color: #ff6d7f24; background: #ff6d7f0c; color: #ff7888; }
 .status-badge.timeout { border-color: #e7ad5524; background: #e7ad550c; color: #ddb05d; }
+.setup-disclaimer { display: flex; align-items: flex-start; gap: 9px; margin: 0 0 15px; padding: 11px 13px; border: 1px solid #59462b; border-radius: 7px; background: #201a12; color: #d9b677; font-size: 10px; line-height: 1.6; }
+.setup-disclaimer svg { flex: 0 0 auto; margin-top: 1px; }
+.setups-panel { margin-bottom: 15px; }
+.setups-table th { padding-right: 10px; padding-left: 10px; }
+.setups-table td { padding-right: 10px; padding-left: 10px; }
+.setup-status { display: inline-flex; padding: 4px 6px; border: 1px solid #3a4050; border-radius: 5px; background: #171b26; color: #b6bfd0; font-size: 9px; font-weight: 600; }
+.setup-status.confirmed { border-color: #41d99b35; background: #41d99b10; color: #59d6a1; }
+.setup-status.wait-retrace, .setup-status.wait-sweep { border-color: #70a7ff30; background: #70a7ff0c; color: #8cb8ff; }
+.setup-status.weak-retrace, .setup-status.wait-mss { border-color: #e7ad5530; background: #e7ad550c; color: #ddb05d; }
+.review-pass, .review-check { font-size: 9px; }
+.review-pass { color: #59d6a1; }
+.review-check { color: #ddb05d; }
+.setup-row-notes { display: grid; gap: 7px; padding: 12px 18px; border-top: 1px solid #202733; }
+.setup-row-notes p { margin: 0; color: #8792a3; font-size: 10px; line-height: 1.5; }
+.setup-row-notes strong { color: #cdd4df; }
 .status-pulse { display: inline-flex; align-items: center; gap: 6px; padding: 5px 8px; border: 1px solid #253a34; border-radius: 20px; color: #63cb9e; font-size: 9px; }
 .status-pulse > span { width: 5px; height: 5px; border-radius: 50%; background: currentColor; box-shadow: 0 0 7px currentColor; }
 .status-pulse.idle { border-color: #33313a; color: #9298a5; }

@@ -10,6 +10,7 @@ A percentage-only crypto signal tracker. It does not connect to exchange account
 - Closes open signals at take-profit, stop-loss, or maximum hold time, and stores the percentage return.
 - Streams signal, setting, and scan-log changes to dashboard visitors. Open-signal prices refresh from public market APIs every 15 seconds.
 - Falls back from Binance's public `data-api.binance.vision` endpoints to Bybit's public spot API.
+- Runs a separate Binance USDT-perpetual top-gainer second-leg scanner. It publishes setup stages to a read-only watchlist and does not create entries, stops, targets, position sizes, or quantities.
 - Allows anonymous read-only access to dashboard data. Settings are read-only in the app; scanner writes use the Edge Function's service-role key.
 
 Default strategy settings are a 3% take-profit, 1.5% stop-loss, 240-minute maximum hold, EMA 9/21, RSI 14 with a 50–65 range, and 1.5x the previous 20-candle average volume. Percentages are entered as percentage points (for example, `3` means 3%).
@@ -26,11 +27,13 @@ Default strategy settings are a 3% take-profit, 1.5% stop-loss, 240-minute maxim
    npx.cmd supabase db push
    ```
 
-   Alternatively, run `supabase/migrations/20261201000000_initial_schema.sql` and then `supabase/migrations/20261201010000_public_read_only_access.sql` in the Supabase SQL Editor, in that order.
+   Alternatively, run `supabase/migrations/20261201000000_initial_schema.sql`, `supabase/migrations/20261201010000_public_read_only_access.sql`, and `supabase/migrations/20261202000000_top_gainer_second_leg.sql` in the Supabase SQL Editor, in that order.
+
+   Manually running SQL does not record migration history. After applying each migration manually, register only the versions that were actually applied with `npx.cmd supabase migration repair --status applied 20261201000000 20261201010000 20261202000000 --remote`; otherwise a later `db push` may try to recreate existing tables.
 
 4. No Supabase Auth setup is needed. The dashboard is public and read-only: visitors can view all signals and scan logs, but cannot write to the database or change settings from the UI. The anon key is designed for browser use; never expose the service-role key.
 
-   If you already applied the original schema migration, apply `supabase/migrations/20261201010000_public_read_only_access.sql` to grant anonymous reads and remove settings write access from browser roles.
+   If you already applied the original schema and public-access migrations, apply `supabase/migrations/20261202000000_top_gainer_second_leg.sql` before deploying the updated scanner.
 
 ## 2. Deploy and schedule the scanner
 
@@ -133,6 +136,23 @@ The workflow builds for a project-site URL (`https://OWNER.github.io/REPOSITORY/
 - Signal creation is serialized in Postgres and enforces the five-open limit and one-open-per-symbol constraint, including when scans overlap.
 - Win rate is wins divided by all closed signals (including timeouts and losses). Average and total returns include every closed signal's `result_pct`.
 - The dashboard displays up to 200 most recent signals; the headline performance metrics are aggregated in Postgres over all closed signals.
+
+## Top gainer second-leg watchlist
+
+The second-leg detector runs alongside the original spot EMA scanner. It uses Binance USDⓈ-M USDT perpetuals only (the spot EMA scanner's Bybit fallback does not apply to this strategy) and writes to the separate `gainer_watchlist` table. An active setup is a watchlist observation, not a trade or recommendation.
+
+The initial `20261202000000_top_gainer_second_leg.sql` migration adds strategy settings, scan counts, and a public-read-only Realtime watchlist. Apply all migrations with `npx.cmd supabase db push`; if running SQL manually, apply the initial schema, public-read-only migration, and then the second-leg migration in timestamp order. Do not deploy the updated Edge Function until the migration has been applied.
+
+Default filters and lifecycle:
+
+- 24-hour gain of at least 20%, at least $20 million USDT quote volume, and an active Binance `TRADING` contract with no monitoring tag.
+- At most 25 active contracts, retained for up to four days. A candidate needs a 1-hour swing impulse of at least 20%, average impulse candle body/range of at least 0.6, and average impulse volume at least 3x the preceding 20-candle average.
+- The impulse requires a pullback swing and a heuristic order-block or fair-value-gap overlap with the 0.5–0.7 retracement band. Retracement from 0.7 to 0.786 is marked weak; beyond 0.786 or below the swing low is invalidated.
+- A rough daily swing-high supply estimate enforces the 1.5x room-to-run filter. Funding at or above 0.05% per 8 hours and 24-hour open-interest growth at or above 20% are excluded. Missing OI history prevents a new setup from being evaluated.
+- The default confirmation timeframe is 15 minutes. A sweep requires a wick below the latest eligible minor swing low and a close back above it, followed by an impulsive close above the last detected lower high. Settings allow choosing 1h confirmation or a close-reclaim sweep.
+- The dashboard labels states such as waiting for retracement, waiting for sweep/MSS, and confirmed. Confirmation does not produce an entry or any exit/position parameters.
+
+Swing points, order blocks, FVGs, and higher-timeframe supply are simplified candle-based heuristics. They do not identify exchange order flow or reliably replace chart review; interpret every setup manually. Binance's announced futures delisting schedule requires an API key, so the no-key scanner can exclude contracts after they stop appearing as tradable but cannot guarantee exclusion of future scheduled delistings in advance. The futures scanner records its scan and confirmation counts and isolates futures scan failures from the existing spot signal scanner.
 
 ## Free-tier notes
 
