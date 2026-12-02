@@ -37,6 +37,10 @@ jobs:
           test -n "$VITE_SUPABASE_ANON_KEY" || { echo "::error::Set the VITE_SUPABASE_ANON_KEY repository Actions secret."; exit 1; }
       - name: Build dashboard
         run: npm run build
+      - name: Verify Pages asset paths
+        run: |
+          grep -Fq "${VITE_BASE_PATH}assets/" dist/index.html || { echo "::error::The built dashboard does not use the GitHub Pages base path."; exit 1; }
+          ! grep -Fq "/src/main.tsx" dist/index.html || { echo "::error::The build output contains the Vite source entry instead of compiled assets."; exit 1; }
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5
       - name: Upload Pages artifact
