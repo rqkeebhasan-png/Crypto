@@ -80,6 +80,9 @@ function App() {
   const [metrics, setMetrics] = useState<SignalMetrics>(emptyMetrics);
   const [loading, setLoading] = useState(true);
   const [refreshError, setRefreshError] = useState("");
+  const [realtimeStatus, setRealtimeStatus] = useState<"CONNECTING" | "SUBSCRIBED" | "ERROR">("CONNECTING");
+  const [realtimeError, setRealtimeError] = useState("");
+  const [realtimeRetry, setRealtimeRetry] = useState(0);
   const [prices, setPrices] = useState<Record<string, number>>({});
   const [priceError, setPriceError] = useState("");
 
@@ -117,6 +120,8 @@ function App() {
       setLoading(false);
       return;
     }
+    setRealtimeStatus("CONNECTING");
+    setRealtimeError("");
     void refreshDashboard();
     const channel = client
       .channel("signaldesk-dashboard")
@@ -125,14 +130,20 @@ function App() {
       .on("postgres_changes", { event: "*", schema: "public", table: "scan_logs" }, () => { void refreshDashboard(); })
       .on("postgres_changes", { event: "*", schema: "public", table: "settings" }, () => { void refreshDashboard(); })
       .subscribe((status) => {
-        if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") setRefreshError("Realtime connection interrupted. Reconnecting…");
+        if (status === "SUBSCRIBED") {
+          setRealtimeStatus("SUBSCRIBED");
+          setRealtimeError("");
+        } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") {
+          setRealtimeStatus("ERROR");
+          setRealtimeError("Realtime updates are unavailable. Dashboard data will refresh periodically.");
+        }
       });
     const interval = window.setInterval(() => { void refreshDashboard(); }, 60_000);
     return () => {
       window.clearInterval(interval);
       void client.removeChannel(channel);
     };
-  }, [refreshDashboard]);
+  }, [refreshDashboard, realtimeRetry]);
 
   const openSignals = useMemo(() => signals.filter((signal) => signal.status === "OPEN"), [signals]);
   const closedSignals = useMemo(() => signals.filter((signal) => signal.status !== "OPEN"), [signals]);
@@ -223,6 +234,7 @@ function App() {
     );
   }
   const scanIsHealthy = latestScan?.status === "SUCCESS" || latestScan?.status === "PARTIAL";
+  const connectionError = refreshError || priceError || realtimeError;
 
   return (
     <div className="app-shell">
@@ -257,19 +269,19 @@ function App() {
         <header className="topbar">
           <div className="breadcrumbs"><span>Workspace</span><ChevronRight size={14} /><strong>{page === "overview" ? "Overview" : page === "setups" ? "Second-leg setups" : "Strategy settings"}</strong></div>
           <div className="topbar-right">
-            <span className={`connection-indicator ${priceError || refreshError ? "warning" : ""}`}>
-              {priceError || refreshError ? <WifiOff size={14} /> : <Wifi size={14} />}
-              {priceError || refreshError ? "Connection issue" : "Live connection"}
+            <span className={`connection-indicator ${connectionError ? "warning" : ""}`}>
+              {realtimeStatus === "SUBSCRIBED" && !connectionError ? <Wifi size={14} /> : <WifiOff size={14} />}
+              {refreshError || priceError ? "Connection issue" : realtimeStatus === "SUBSCRIBED" ? "Live updates" : realtimeStatus === "CONNECTING" ? "Connecting…" : "Polling fallback"}
             </span>
             <span className="public-tag"><Eye size={14} /> Public access</span>
           </div>
         </header>
 
-        {(refreshError || priceError) && (
+        {connectionError && (
           <div className="notice-banner">
             <CircleHelp size={16} />
-            <span>{refreshError || priceError}</span>
-            <button className="text-button" onClick={() => { void refreshDashboard(); }}>Retry</button>
+            <span>{connectionError}</span>
+            <button className="text-button" onClick={() => { void refreshDashboard(); setRealtimeRetry((retry) => retry + 1); }}>Retry</button>
           </div>
         )}
 
